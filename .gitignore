@@ -1,0 +1,5 @@
+# Ignore local properties file containing the Groq API key
+src/main/resources/application.properties
+
+# Ignore Maven build output
+target/

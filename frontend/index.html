@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Application Generator</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <!-- Top navigation bar with title and backend status indicator -->
+    <header class="navbar">
+        <div class="container navbar-content">
+            <div class="brand">
+                <span class="brand-badge">AI</span>
+                <h1>AI Application Generator</h1>
+            </div>
+            <div class="backend-status">
+                <span id="statusDot" class="status-dot offline"></span>
+                <span id="statusText">Backend: Checking...</span>
+                <button type="button" id="checkBackendBtn" class="btn-secondary">Check Status</button>
+            </div>
+        </div>
+    </header>
+
+    <main class="container">
+        <!-- Simple landing page intro -->
+        <section class="hero">
+            <h2>Turn Business Requirements into an Application</h2>
+            <p>
+                Describe what you want to build or upload a requirements document (PDF or DOCX),
+                then click <strong>Generate Application</strong>.
+            </p>
+        </section>
+
+        <!-- Main workspace: input form on top/left, empty output area below/right -->
+        <section class="workspace">
+            <!-- Input Card -->
+            <div class="card input-card">
+                <h3>1. Provide Requirements</h3>
+
+                <!-- Business requirements textarea -->
+                <div class="form-group">
+                    <label for="requirementsInput">Business Requirements</label>
+                    <textarea
+                        id="requirementsInput"
+                        rows="7"
+                        placeholder="Example: Build an employee leave tracker with a dashboard, request form, and manager approval status..."
+                    ></textarea>
+                </div>
+
+                <!-- File upload for multiple PDF and DOCX files -->
+                <div class="form-group">
+                    <label for="documentUpload">Upload Requirements Documents (PDF or DOCX)</label>
+                    <div class="file-upload-box">
+                        <input
+                            type="file"
+                            id="documentUpload"
+                            accept=".pdf,.docx"
+                            multiple
+                        >
+                        <p id="selectedFileName" class="file-hint">No files selected (.pdf or .docx only, multiple allowed)</p>
+                        <div class="file-actions">
+                            <button type="button" id="extractBtn" class="btn-secondary">Extract Text</button>
+                            <button type="button" id="clearFilesBtn" class="btn-secondary">Clear Files</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Validation or info message -->
+                <p id="formMessage" class="form-message" aria-live="polite"></p>
+
+                <!-- Generate Application button -->
+                <button type="button" id="generateBtn" class="btn-primary">
+                    Generate Application
+                </button>
+            </div>
+
+            <!-- Output Area to Display the Dynamically Rendered Application -->
+            <div class="card output-card">
+                <div class="output-header">
+                    <h3>2. Generated Application</h3>
+                    <div class="output-header-actions">
+                        <button type="button" id="toggleViewBtn" class="btn-secondary" hidden>View JSON</button>
+                        <button type="button" id="clearOutputBtn" class="btn-secondary">Clear</button>
+                    </div>
+                </div>
+                <div id="generatedAppArea" class="generated-app-area">
+                    <!-- Dynamically rendered application or JSON blueprint appears here -->
+                </div>
+            </div>
+        </section>
+
+        <!-- Extracted Document Text Section -->
+        <section class="card extracted-section">
+            <div class="output-header">
+                <h3>3. Extracted Document Text</h3>
+                <button type="button" id="clearExtractedBtn" class="btn-secondary">Clear Text</button>
+            </div>
+            <div id="extractedTextArea" class="extracted-text-area">
+                <p class="empty-hint">Upload PDF or DOCX files above to view extracted text here.</p>
+            </div>
+        </section>
+    </main>
+
+    <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+com\interview\appgenerator\DocumentService.class
+com\interview\appgenerator\GroqService.class
+com\interview\appgenerator\ApplicationService.class
+com\interview\appgenerator\DocumentController.class
+com\interview\appgenerator\ApplicationController.class
+com\interview\appgenerator\HealthController.class
+com\interview\appgenerator\AiController.class
+com\interview\appgenerator\AppGeneratorApplication.class

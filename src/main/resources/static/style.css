@@ -325,6 +325,91 @@ textarea:focus {
     background-color: var(--app-primary);
     color: #ffffff;
     padding: 14px 18px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.app-header-user {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.82rem;
+}
+
+.app-header-user select {
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.4);
+    background-color: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+    font-size: 0.82rem;
+    cursor: pointer;
+}
+
+.app-header-user select option {
+    color: #0f172a;
+    background-color: #ffffff;
+}
+
+/* Quota / Leave Balance Cards */
+.quota-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.quota-card {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-top: 3px solid var(--app-primary);
+    border-radius: 8px;
+    padding: 12px;
+}
+
+.quota-card-title {
+    font-size: 0.85rem;
+    font-weight: 700;
+    color: #0f172a;
+    margin-bottom: 8px;
+}
+
+.quota-metrics {
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 0.78rem;
+    color: #475569;
+}
+
+.quota-metrics span strong {
+    display: block;
+    font-size: 1rem;
+    color: #0f172a;
+}
+
+.quota-metrics .quota-remaining strong {
+    color: var(--app-primary);
+}
+
+/* Live Available Balance Hint inside Forms */
+.quota-hint-box {
+    background-color: #eef2ff;
+    border: 1px solid #c7d2fe;
+    color: #1e293b;
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 0.83rem;
+    margin-bottom: 12px;
+}
+
+.quota-hint-box.insufficient {
+    background-color: #fef2f2;
+    border-color: #fecaca;
+    color: #b91c1c;
 }
 
 .app-shell-header h4 {

@@ -351,7 +351,7 @@ function toggleBlueprintView() {
 }
 
 // ============================================================================
-// localStorage Persistence Helpers (Isolated Per Application & Screen/Table)
+// localStorage Persistence & Seed Data Helpers
 // ============================================================================
 
 /**
@@ -366,9 +366,6 @@ function getAppStorageKey(blueprint) {
     return "ai_app_data_" + (slug || "default_app");
 }
 
-/**
- * Saves the active blueprint (and optional active screen ID) in localStorage.
- */
 function saveBlueprintToStorage(blueprint, activeScreenId) {
     try {
         localStorage.setItem(LAST_BLUEPRINT_KEY, JSON.stringify(blueprint));
@@ -382,9 +379,6 @@ function saveBlueprintToStorage(blueprint, activeScreenId) {
     }
 }
 
-/**
- * Reads all saved table buckets for a specific generated application.
- */
 function loadAppData(appKey) {
     try {
         const raw = localStorage.getItem(appKey);
@@ -398,9 +392,6 @@ function loadAppData(appKey) {
     }
 }
 
-/**
- * Writes all table buckets for a specific generated application to localStorage.
- */
 function saveAppData(appKey, appData) {
     try {
         localStorage.setItem(appKey, JSON.stringify(appData));
@@ -411,37 +402,200 @@ function saveAppData(appKey, appData) {
 }
 
 /**
- * Returns the unique storage bucket key for a table inside a screen.
+ * Seeds initial entity records once per generated application if not already stored.
+ */
+function ensureSeedData(blueprint, appKey) {
+    if (!blueprint || !blueprint.seedData || typeof blueprint.seedData !== "object") {
+        return;
+    }
+
+    const appData = loadAppData(appKey);
+    let changed = false;
+
+    for (const entityName of Object.keys(blueprint.seedData)) {
+        const bucketKey = "entity:" + entityName;
+        if (Array.isArray(appData[bucketKey])) {
+            continue;
+        }
+
+        const rawList = blueprint.seedData[entityName];
+        if (!Array.isArray(rawList)) {
+            continue;
+        }
+
+        appData[bucketKey] = rawList
+            .filter((item) => item && typeof item === "object")
+            .map((item) => {
+                const record = { _id: item._id || createRecordId(), ...item };
+                initializeOwnerQuotaFields(record, entityName, blueprint.quotaTracking);
+                return record;
+            });
+        changed = true;
+    }
+
+    if (changed) {
+        saveAppData(appKey, appData);
+    }
+}
+
+/**
+ * Ensures an owner record (e.g., an employee) has allocated/used/remaining fields initialized.
+ */
+function initializeOwnerQuotaFields(record, entityName, quotaTracking) {
+    if (!quotaTracking || quotaTracking.ownerEntity !== entityName || !Array.isArray(quotaTracking.categories)) {
+        return;
+    }
+
+    for (const cat of quotaTracking.categories) {
+        if (!cat || typeof cat !== "object") {
+            continue;
+        }
+        const allocatedKey = getSafeText(cat.allocatedField, "");
+        const usedKey = getSafeText(cat.usedField, "");
+        const remainingKey = getSafeText(cat.remainingField, "");
+        if (!allocatedKey || !usedKey || !remainingKey) {
+            continue;
+        }
+
+        const defaultAlloc = Number(cat.defaultAllocated || 0);
+        const allocated = record[allocatedKey] !== undefined && record[allocatedKey] !== ""
+            ? Number(record[allocatedKey])
+            : defaultAlloc;
+        const used = record[usedKey] !== undefined && record[usedKey] !== ""
+            ? Number(record[usedKey])
+            : 0;
+        const remaining = record[remainingKey] !== undefined && record[remainingKey] !== ""
+            ? Number(record[remainingKey])
+            : Math.max(0, allocated - used);
+
+        record[allocatedKey] = Number.isNaN(allocated) ? defaultAlloc : allocated;
+        record[usedKey] = Number.isNaN(used) ? 0 : used;
+        record[remainingKey] = Number.isNaN(remaining) ? Math.max(0, record[allocatedKey] - record[usedKey]) : remaining;
+    }
+}
+
+/**
+ * Returns the storage bucket key for a table (shared by entity if configured, else per screen).
  */
 function getTableBucketKey(screen, table, tableIndex) {
+    if (table && typeof table.entity === "string" && table.entity.trim().length > 0) {
+        return "entity:" + table.entity.trim();
+    }
     const screenId = getSafeText(screen && screen.id, "screen");
     const tableId = getSafeText(table && table.id, "table_" + tableIndex);
     return screenId + ":" + tableId;
 }
 
-/**
- * Gets all records stored in a specific screen/table bucket.
- */
 function getBucketRecords(appKey, bucketKey) {
     const appData = loadAppData(appKey);
     const list = appData[bucketKey];
     return Array.isArray(list) ? list : [];
 }
 
-/**
- * Saves records into a specific screen/table bucket.
- */
 function saveBucketRecords(appKey, bucketKey, records) {
     const appData = loadAppData(appKey);
     appData[bucketKey] = records;
     return saveAppData(appKey, appData);
 }
 
-/**
- * Generates a unique ID for each newly created record.
- */
 function createRecordId() {
     return "rec_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
+}
+
+// ============================================================================
+// Active User Context & Quota Helpers (Blueprint-Driven)
+// ============================================================================
+
+function getActiveUserContext(blueprint, appKey) {
+    const uc = blueprint && blueprint.userContext;
+    if (!uc || !uc.enabled || !uc.userEntity) {
+        return null;
+    }
+
+    const users = getBucketRecords(appKey, "entity:" + uc.userEntity);
+    if (users.length === 0) {
+        return null;
+    }
+
+    const appData = loadAppData(appKey);
+    const idField = getSafeText(uc.idField, "id");
+    const savedUserId = appData.__activeUserId || uc.defaultUserId;
+
+    const activeUser = users.find((u) => String(getRecordValue(u, idField) || "") === String(savedUserId || ""))
+        || users[0];
+
+    return {
+        config: uc,
+        users: users,
+        activeUser: activeUser
+    };
+}
+
+function setActiveUserId(appKey, userId) {
+    const appData = loadAppData(appKey);
+    appData.__activeUserId = userId;
+    saveAppData(appKey, appData);
+}
+
+/**
+ * Finds an owner record in quotaTracking.ownerEntity by ID or Name.
+ */
+function findQuotaOwnerRecord(blueprint, appKey, ownerIdentifier, activeUserCtx) {
+    const qt = blueprint && blueprint.quotaTracking;
+    if (!qt || !qt.ownerEntity) {
+        return null;
+    }
+
+    const owners = getBucketRecords(appKey, "entity:" + qt.ownerEntity);
+    if (owners.length === 0) {
+        return null;
+    }
+
+    const keyField = getSafeText(qt.ownerKeyField, "id");
+    const nameField = getSafeText(qt.ownerNameField, "name");
+
+    if (ownerIdentifier !== undefined && ownerIdentifier !== null && String(ownerIdentifier).trim() !== "") {
+        const needle = normalizeKey(ownerIdentifier);
+        const found = owners.find((owner) => {
+            const idMatch = normalizeKey(getRecordValue(owner, keyField)) === needle;
+            const nameMatch = normalizeKey(getRecordValue(owner, nameField)) === needle;
+            return idMatch || nameMatch;
+        });
+        if (found) {
+            return found;
+        }
+    }
+
+    if (activeUserCtx && activeUserCtx.activeUser) {
+        const activeId = getRecordValue(activeUserCtx.activeUser, keyField);
+        return owners.find((o) => String(getRecordValue(o, keyField)) === String(activeId))
+            || activeUserCtx.activeUser;
+    }
+
+    return owners[0];
+}
+
+/**
+ * Matches a category string (e.g. "Sick" or "Sick Leave") to a category definition.
+ */
+function findQuotaCategory(quotaTracking, categoryValue) {
+    if (!quotaTracking || !Array.isArray(quotaTracking.categories) || !categoryValue) {
+        return null;
+    }
+
+    const targetNorm = normalizeKey(categoryValue);
+    if (!targetNorm) {
+        return null;
+    }
+
+    return quotaTracking.categories.find((cat) => {
+        const keyNorm = normalizeKey(cat.key);
+        const labelNorm = normalizeKey(cat.label);
+        return keyNorm === targetNorm
+            || labelNorm === targetNorm
+            || keyNorm.startsWith(targetNorm)
+            || targetNorm.startsWith(keyNorm);
+    }) || null;
 }
 
 // ============================================================================
@@ -463,6 +617,8 @@ function renderApplicationBlueprint(blueprint, targetContainer, preferredScreenI
     }
 
     const appKey = getAppStorageKey(blueprint);
+    ensureSeedData(blueprint, appKey);
+
     const screens = Array.isArray(blueprint.screens) ? blueprint.screens : [];
     const navigation = buildNavigationItems(blueprint.navigation, screens);
 
@@ -471,19 +627,24 @@ function renderApplicationBlueprint(blueprint, targetContainer, preferredScreenI
     appShell.className = "generated-app-shell";
     applyBlueprintTheme(appShell, blueprint.theme);
 
-    // Header with app name and description
+    // Header with app name, description, and optional active user switcher
     const header = document.createElement("div");
     header.className = "app-shell-header";
 
+    const headerTitleBox = document.createElement("div");
     const appTitle = document.createElement("h4");
     appTitle.textContent = getSafeText(blueprint.appName, "Generated Application");
-    header.appendChild(appTitle);
+    headerTitleBox.appendChild(appTitle);
 
     if (typeof blueprint.description === "string" && blueprint.description.trim()) {
         const appDesc = document.createElement("p");
         appDesc.textContent = blueprint.description.trim();
-        header.appendChild(appDesc);
+        headerTitleBox.appendChild(appDesc);
     }
+    header.appendChild(headerTitleBox);
+
+    const userSwitcherContainer = document.createElement("div");
+    header.appendChild(userSwitcherContainer);
 
     // Body containing sidebar + active screen area
     const body = document.createElement("div");
@@ -509,13 +670,57 @@ function renderApplicationBlueprint(blueprint, targetContainer, preferredScreenI
         return;
     }
 
-    // Pick initial screen (restored screen if valid, otherwise first nav/screen)
     const defaultScreenId = navigation.length > 0 ? navigation[0].screenId : screens[0].id;
     let activeScreenId = screens.some((s) => s && s.id === preferredScreenId)
         ? preferredScreenId
         : defaultScreenId;
 
+    function refreshUserSwitcher() {
+        userSwitcherContainer.replaceChildren();
+        const ctx = getActiveUserContext(blueprint, appKey);
+        if (!ctx) {
+            return;
+        }
+
+        const wrapper = document.createElement("div");
+        wrapper.className = "app-header-user";
+
+        const label = document.createElement("span");
+        label.textContent = "Acting as:";
+
+        const select = document.createElement("select");
+        const idField = getSafeText(ctx.config.idField, "id");
+        const nameField = getSafeText(ctx.config.nameField, "name");
+        const roleField = getSafeText(ctx.config.roleField, "role");
+        const activeId = String(getRecordValue(ctx.activeUser, idField) || "");
+
+        for (const u of ctx.users) {
+            const opt = document.createElement("option");
+            const uid = String(getRecordValue(u, idField) || "");
+            const uname = String(getRecordValue(u, nameField) || uid);
+            const urole = String(getRecordValue(u, roleField) || "");
+            opt.value = uid;
+            opt.textContent = urole ? uname + " (" + urole + ")" : uname;
+            if (uid === activeId) {
+                opt.selected = true;
+            }
+            select.appendChild(opt);
+        }
+
+        select.addEventListener("change", () => {
+            setActiveUserId(appKey, select.value);
+            activeEditState = null;
+            activeViewedRecord = null;
+            navigateToScreen(activeScreenId, "Switched active user.", "info");
+        });
+
+        wrapper.appendChild(label);
+        wrapper.appendChild(select);
+        userSwitcherContainer.appendChild(wrapper);
+    }
+
     function navigateToScreen(targetScreenId, statusTextMessage, bannerType) {
+        refreshUserSwitcher();
         const matchedScreen = screens.find((s) => s && s.id === targetScreenId);
         if (!matchedScreen) {
             renderScreen(
@@ -545,6 +750,7 @@ function renderApplicationBlueprint(blueprint, targetContainer, preferredScreenI
     }
 
     // Initial render
+    refreshUserSwitcher();
     saveBlueprintToStorage(blueprint, activeScreenId);
     renderSidebar(sidebar, navigation, activeScreenId, navigateToScreen);
     renderScreen(
@@ -556,9 +762,6 @@ function renderApplicationBlueprint(blueprint, targetContainer, preferredScreenI
     );
 }
 
-/**
- * Applies theme colors safely via CSS variables after validating hex color values.
- */
 function applyBlueprintTheme(appShell, theme) {
     if (!theme || typeof theme !== "object") {
         return;
@@ -569,9 +772,6 @@ function applyBlueprintTheme(appShell, theme) {
     appShell.style.setProperty("--app-bg", sanitizeHexColor(theme.backgroundColor, "#f8fafc"));
 }
 
-/**
- * Ensures only safe hex color strings are used for CSS styles.
- */
 function sanitizeHexColor(value, fallbackColor) {
     if (typeof value === "string" && /^#[0-9a-fA-F]{3,8}$/.test(value.trim())) {
         return value.trim();
@@ -579,9 +779,6 @@ function sanitizeHexColor(value, fallbackColor) {
     return fallbackColor;
 }
 
-/**
- * Uses blueprint.navigation if available, or falls back to blueprint.screens.
- */
 function buildNavigationItems(navigation, screens) {
     if (Array.isArray(navigation) && navigation.length > 0) {
         return navigation
@@ -600,16 +797,10 @@ function buildNavigationItems(navigation, screens) {
         }));
 }
 
-/**
- * Finds a screen by ID or falls back to the first valid screen.
- */
 function findScreenOrFirst(screens, screenId) {
     return screens.find((s) => s && s.id === screenId) || screens[0];
 }
 
-/**
- * Renders the navigation sidebar buttons and highlights the active screen.
- */
 function renderSidebar(sidebarEl, navigationItems, activeScreenId, onNavigate) {
     sidebarEl.replaceChildren();
 
@@ -638,7 +829,7 @@ function renderSidebar(sidebarEl, navigationItems, activeScreenId, onNavigate) {
 }
 
 /**
- * Renders a single screen: title, banner, dashboard counts, actions, forms, and tables.
+ * Renders a single screen: title, banner, quota balances, dashboard counts, actions, forms, and tables.
  */
 function renderScreen(screen, blueprint, appKey, container, onNavigate, statusMessage, bannerType) {
     container.replaceChildren();
@@ -651,7 +842,8 @@ function renderScreen(screen, blueprint, appKey, container, onNavigate, statusMe
         return;
     }
 
-    // Screen title and type badge
+    const activeUserCtx = getActiveUserContext(blueprint, appKey);
+
     const titleRow = document.createElement("div");
     titleRow.className = "screen-title-row";
 
@@ -666,20 +858,30 @@ function renderScreen(screen, blueprint, appKey, container, onNavigate, statusMe
     titleRow.appendChild(typeBadge);
     container.appendChild(titleRow);
 
-    // Feedback banner inside the screen
     const bannerArea = document.createElement("div");
     container.appendChild(bannerArea);
     if (statusMessage) {
         showScreenBanner(bannerArea, statusMessage, bannerType || "info");
     }
 
-    // Dashboard summary with live record counts from localStorage
+    // Render quota balance cards when configured on the screen (e.g. Employee Dashboard)
     const screenType = getSafeText(screen.type, "").toLowerCase();
+    const shouldShowQuota = Boolean(
+        blueprint.quotaTracking
+        && (
+            (screen.quotaDisplay && screen.quotaDisplay.showForActiveUser !== false)
+            || (screenType === "dashboard" && !screenHasFilteredQueueTable(screen))
+        )
+    );
+    if (shouldShowQuota) {
+        container.appendChild(createQuotaBalanceCards(blueprint, appKey, activeUserCtx));
+    }
+
+    // Dashboard summary with deduplicated live counts from localStorage
     if (screenType === "dashboard") {
         container.appendChild(createDashboardSummary(blueprint, appKey));
     }
 
-    // Screen-level action buttons
     if (Array.isArray(screen.actions) && screen.actions.length > 0) {
         const actionBar = createActionButtons(screen.actions, onNavigate, (msg, type) => {
             showScreenBanner(bannerArea, msg, type);
@@ -687,23 +889,21 @@ function renderScreen(screen, blueprint, appKey, container, onNavigate, statusMe
         container.appendChild(actionBar);
     }
 
-    // Render forms defined on this screen
     const forms = Array.isArray(screen.forms) ? screen.forms : [];
     for (const formDef of forms) {
         container.appendChild(
-            createFormSection(formDef, screen, blueprint, appKey, onNavigate, bannerArea)
+            createFormSection(formDef, screen, blueprint, appKey, activeUserCtx, onNavigate, bannerArea)
         );
     }
 
-    // Render tables defined on this screen
     const tables = Array.isArray(screen.tables) ? screen.tables : [];
     for (let i = 0; i < tables.length; i++) {
         container.appendChild(
-            createTableSection(tables[i], i, screen, blueprint, appKey, onNavigate, bannerArea)
+            createTableSection(tables[i], i, screen, blueprint, appKey, activeUserCtx, onNavigate, bannerArea)
         );
     }
 
-    if (screenType !== "dashboard" && forms.length === 0 && tables.length === 0) {
+    if (screenType !== "dashboard" && !shouldShowQuota && forms.length === 0 && tables.length === 0) {
         const emptyHint = document.createElement("p");
         emptyHint.className = "empty-hint";
         emptyHint.textContent = "This screen has no forms or tables configured.";
@@ -711,8 +911,78 @@ function renderScreen(screen, blueprint, appKey, container, onNavigate, statusMe
     }
 }
 
+function screenHasFilteredQueueTable(screen) {
+    const tables = Array.isArray(screen && screen.tables) ? screen.tables : [];
+    return tables.some((t) => t && t.filter && typeof t.filter === "object" && Object.keys(t.filter).length > 0);
+}
+
 /**
- * Builds live dashboard count cards using saved records in localStorage.
+ * Renders generic quota/balance cards (allocated, used, remaining) for the active user.
+ */
+function createQuotaBalanceCards(blueprint, appKey, activeUserCtx) {
+    const qt = blueprint.quotaTracking;
+    const owner = findQuotaOwnerRecord(blueprint, appKey, null, activeUserCtx);
+
+    const wrapper = document.createElement("div");
+
+    if (owner) {
+        const ownerLabel = document.createElement("p");
+        ownerLabel.className = "empty-hint";
+        ownerLabel.style.marginBottom = "8px";
+        const ownerName = getRecordValue(owner, getSafeText(qt.ownerNameField, "name")) || "Current User";
+        ownerLabel.textContent = "Balances for: " + ownerName;
+        wrapper.appendChild(ownerLabel);
+    }
+
+    const grid = document.createElement("div");
+    grid.className = "quota-cards-grid";
+
+    const categories = Array.isArray(qt.categories) ? qt.categories : [];
+    for (const cat of categories) {
+        const card = document.createElement("div");
+        card.className = "quota-card";
+
+        const title = document.createElement("div");
+        title.className = "quota-card-title";
+        title.textContent = getSafeText(cat.label, getSafeText(cat.key, "Balance"));
+        card.appendChild(title);
+
+        const defaultAlloc = Number(cat.defaultAllocated || 0);
+        const allocated = owner && cat.allocatedField ? Number(getRecordValue(owner, cat.allocatedField) ?? defaultAlloc) : defaultAlloc;
+        const used = owner && cat.usedField ? Number(getRecordValue(owner, cat.usedField) ?? 0) : 0;
+        const remaining = owner && cat.remainingField
+            ? Number(getRecordValue(owner, cat.remainingField) ?? Math.max(0, allocated - used))
+            : Math.max(0, allocated - used);
+
+        const metrics = document.createElement("div");
+        metrics.className = "quota-metrics";
+
+        metrics.appendChild(createQuotaMetric("Allocated", allocated));
+        metrics.appendChild(createQuotaMetric("Used", used));
+        metrics.appendChild(createQuotaMetric("Remaining", remaining, true));
+
+        card.appendChild(metrics);
+        grid.appendChild(card);
+    }
+
+    wrapper.appendChild(grid);
+    return wrapper;
+}
+
+function createQuotaMetric(label, value, highlight) {
+    const span = document.createElement("span");
+    if (highlight) {
+        span.className = "quota-remaining";
+    }
+    const strong = document.createElement("strong");
+    strong.textContent = String(Number.isNaN(value) ? 0 : value);
+    span.appendChild(strong);
+    span.appendChild(document.createTextNode(label));
+    return span;
+}
+
+/**
+ * Builds live dashboard count cards using deduplicated saved entity/table buckets.
  */
 function createDashboardSummary(blueprint, appKey) {
     const screens = Array.isArray(blueprint.screens) ? blueprint.screens : [];
@@ -722,6 +992,7 @@ function createDashboardSummary(blueprint, appKey) {
     let pendingCount = 0;
     let approvedCount = 0;
     let rejectedCount = 0;
+    const seenBuckets = new Set();
     const tableStats = [];
 
     for (const screen of screens) {
@@ -729,11 +1000,16 @@ function createDashboardSummary(blueprint, appKey) {
         for (let i = 0; i < tables.length; i++) {
             const table = tables[i];
             const bucketKey = getTableBucketKey(screen, table, i);
+            if (seenBuckets.has(bucketKey)) {
+                continue;
+            }
+            seenBuckets.add(bucketKey);
+
             const records = Array.isArray(appData[bucketKey]) ? appData[bucketKey] : [];
             totalRecords += records.length;
 
             tableStats.push({
-                label: getSafeText(table && table.title, "Table"),
+                label: getSafeText(table && table.title, "Records"),
                 value: String(records.length)
             });
 
@@ -786,11 +1062,45 @@ function createDashboardSummary(blueprint, appKey) {
 }
 
 /**
- * Resolves which screen/table bucket a form saves its records into.
+ * Resolves which entity/table bucket a form saves its records into.
  */
 function resolveFormTarget(blueprint, currentScreen, formDef) {
     const screens = Array.isArray(blueprint.screens) ? blueprint.screens : [];
     const actions = Array.isArray(formDef && formDef.actions) ? formDef.actions : [];
+
+    // 0. If form declares an explicit entity, bind directly to "entity:<name>"
+    if (formDef && typeof formDef.entity === "string" && formDef.entity.trim().length > 0) {
+        const entityName = formDef.entity.trim();
+        const bucketKey = "entity:" + entityName;
+
+        let targetScreenId = getSafeText(currentScreen && currentScreen.id, "");
+        let targetTable = null;
+
+        for (const action of actions) {
+            if (action && getSafeText(action.type, "").toLowerCase() === "submit" && action.target) {
+                const candidate = screens.find((s) => s && s.id === action.target);
+                if (candidate) {
+                    targetScreenId = candidate.id;
+                    const tables = Array.isArray(candidate.tables) ? candidate.tables : [];
+                    targetTable = tables.find((t) => t && t.entity === entityName) || tables[0] || null;
+                    break;
+                }
+            }
+        }
+
+        if (!targetTable) {
+            for (const screen of screens) {
+                const tables = screen && Array.isArray(screen.tables) ? screen.tables : [];
+                const found = tables.find((t) => t && t.entity === entityName);
+                if (found) {
+                    targetTable = found;
+                    break;
+                }
+            }
+        }
+
+        return { bucketKey, targetScreenId, targetTable, entityName };
+    }
 
     // 1. Check if the form's submit action targets a screen with a table
     for (const action of actions) {
@@ -851,7 +1161,6 @@ function resolveFormTarget(blueprint, currentScreen, formDef) {
         return bestMatch;
     }
 
-    // 4. Fallback: use the first table in the blueprint if any, or form-specific bucket
     for (const screen of screens) {
         if (screen && Array.isArray(screen.tables) && screen.tables.length > 0) {
             return {
@@ -871,9 +1180,9 @@ function resolveFormTarget(blueprint, currentScreen, formDef) {
 }
 
 /**
- * Creates a form card supporting both creating new records and editing existing ones.
+ * Creates a form card supporting calculations, quota checks, creating, and editing.
  */
-function createFormSection(formDef, currentScreen, blueprint, appKey, onNavigate, bannerArea) {
+function createFormSection(formDef, currentScreen, blueprint, appKey, activeUserCtx, onNavigate, bannerArea) {
     const card = document.createElement("div");
     card.className = "dynamic-section-card";
 
@@ -897,7 +1206,39 @@ function createFormSection(formDef, currentScreen, blueprint, appKey, onNavigate
     const formEl = document.createElement("form");
     formEl.noValidate = true;
 
-    const fields = Array.isArray(formDef.fields) ? formDef.fields : [];
+    // Optional live quota hint box inside forms with quotaCheck
+    let quotaHintBox = null;
+    if (formDef.quotaCheck && blueprint.quotaTracking) {
+        quotaHintBox = document.createElement("div");
+        quotaHintBox.className = "quota-hint-box";
+        formEl.appendChild(quotaHintBox);
+    }
+
+    const rawFields = Array.isArray(formDef.fields) ? formDef.fields : [];
+    const fields = [...rawFields];
+
+    // Ensure every calculated targetField (e.g. "days" or "total") has a visible readonly field
+    if (Array.isArray(formDef.calculations)) {
+        for (const calc of formDef.calculations) {
+            if (calc && calc.targetField) {
+                const targetNorm = normalizeKey(calc.targetField);
+                const exists = fields.some((f) => f && normalizeKey(f.name) === targetNorm);
+                if (!exists) {
+                    const rawName = String(calc.targetField);
+                    const prettyLabel = rawName.charAt(0).toUpperCase() + rawName.slice(1).replace(/([A-Z])/g, " $1");
+                    fields.push({
+                        name: rawName,
+                        label: prettyLabel,
+                        type: "number",
+                        readonly: true,
+                        placeholder: "Auto-calculated",
+                        validationRules: { required: false }
+                    });
+                }
+            }
+        }
+    }
+
     if (fields.length === 0) {
         const hint = document.createElement("p");
         hint.className = "empty-hint";
@@ -905,12 +1246,27 @@ function createFormSection(formDef, currentScreen, blueprint, appKey, onNavigate
         formEl.appendChild(hint);
     } else {
         for (const fieldDef of fields) {
-            const initialValue = isEditingThisTarget
-                ? getRecordValue(activeEditState.record, fieldDef.name)
-                : undefined;
+            let initialValue;
+            if (isEditingThisTarget) {
+                initialValue = getRecordValue(activeEditState.record, fieldDef.name);
+            } else {
+                initialValue = getDefaultValueFromActiveUser(fieldDef, activeUserCtx, targetInfo);
+            }
             formEl.appendChild(createFormField(fieldDef, initialValue));
         }
     }
+
+    // Wire up live calculated fields (e.g., inclusive date difference) & quota balance hint
+    function updateCalculationsAndQuotaHint() {
+        applyFormCalculations(formEl, formDef.calculations);
+        if (quotaHintBox) {
+            evaluateQuotaHint(formEl, formDef.quotaCheck, blueprint, appKey, activeUserCtx, quotaHintBox);
+        }
+    }
+
+    formEl.addEventListener("input", updateCalculationsAndQuotaHint);
+    formEl.addEventListener("change", updateCalculationsAndQuotaHint);
+    updateCalculationsAndQuotaHint();
 
     const actions = Array.isArray(formDef.actions) && formDef.actions.length > 0
         ? formDef.actions
@@ -936,6 +1292,7 @@ function createFormSection(formDef, currentScreen, blueprint, appKey, onNavigate
             btn.addEventListener("click", () => {
                 formEl.reset();
                 clearFormErrors(formEl);
+                updateCalculationsAndQuotaHint();
                 showScreenBanner(bannerArea, "Form inputs cleared.", "info");
             });
         } else if (actionType === "navigate") {
@@ -970,22 +1327,61 @@ function createFormSection(formDef, currentScreen, blueprint, appKey, onNavigate
 
     formEl.appendChild(actionBar);
 
-    // Handle form submission: validate, save to localStorage, and update UI
+    // Handle form submission: calculate, validate required fields & business rules, save
     formEl.addEventListener("submit", (event) => {
         event.preventDefault();
+        clearFormErrors(formEl);
+
+        const calcError = applyFormCalculations(formEl, formDef.calculations);
+        if (calcError) {
+            showScreenBanner(bannerArea, calcError, "error");
+            return;
+        }
 
         if (!validateDynamicForm(formEl)) {
             showScreenBanner(bannerArea, "Please fix the required fields highlighted below.", "error");
             return;
         }
 
+        if (formDef.quotaCheck && blueprint.quotaTracking) {
+            const quotaError = evaluateQuotaHint(
+                formEl,
+                formDef.quotaCheck,
+                blueprint,
+                appKey,
+                activeUserCtx,
+                quotaHintBox
+            );
+            if (quotaError) {
+                showScreenBanner(bannerArea, quotaError, "error");
+                return;
+            }
+        }
+
         const submittedValues = collectFormValues(formEl);
+
+        // Attach active user identity fields if the form omits them on a user-scoped entity
+        if (activeUserCtx && activeUserCtx.activeUser && targetInfo.entityName !== activeUserCtx.config.userEntity) {
+            const idField = getSafeText(activeUserCtx.config.idField, "employeeId");
+            const nameField = getSafeText(activeUserCtx.config.nameField, "name");
+            if (!submittedValues[idField]) {
+                submittedValues[idField] = getRecordValue(activeUserCtx.activeUser, idField) || "";
+            }
+            if (!submittedValues.employeeName && getRecordValue(activeUserCtx.activeUser, nameField)) {
+                submittedValues.employeeName = getRecordValue(activeUserCtx.activeUser, nameField);
+            }
+        }
+
         const existingRecords = getBucketRecords(appKey, targetInfo.bucketKey);
 
         if (isEditingThisTarget && activeEditState) {
             const updatedRecords = existingRecords.map((rec) => {
                 if (rec._id === activeEditState.record._id) {
-                    return { ...rec, ...submittedValues };
+                    const merged = { ...rec, ...submittedValues };
+                    if (targetInfo.entityName) {
+                        initializeOwnerQuotaFields(merged, targetInfo.entityName, blueprint.quotaTracking);
+                    }
+                    return merged;
                 }
                 return rec;
             });
@@ -1001,11 +1397,14 @@ function createFormSection(formDef, currentScreen, blueprint, appKey, onNavigate
             return;
         }
 
-        // Create a new record and initialize "status" to "Pending" if the target table has a status column
         const newRecord = {
             _id: createRecordId(),
             ...submittedValues
         };
+
+        if (targetInfo.entityName) {
+            initializeOwnerQuotaFields(newRecord, targetInfo.entityName, blueprint.quotaTracking);
+        }
         if (tableHasStatusColumn(targetInfo.targetTable) && !findStatusValue(newRecord)) {
             newRecord.status = "Pending";
         }
@@ -1023,6 +1422,176 @@ function createFormSection(formDef, currentScreen, blueprint, appKey, onNavigate
 
     card.appendChild(formEl);
     return card;
+}
+
+function getDefaultValueFromActiveUser(fieldDef, activeUserCtx, targetInfo) {
+    if (!activeUserCtx || !activeUserCtx.activeUser || !fieldDef || !fieldDef.name) {
+        return undefined;
+    }
+    if (targetInfo.entityName && targetInfo.entityName === activeUserCtx.config.userEntity) {
+        return undefined;
+    }
+
+    const fieldNorm = normalizeKey(fieldDef.name);
+    const idField = getSafeText(activeUserCtx.config.idField, "employeeId");
+    const nameField = getSafeText(activeUserCtx.config.nameField, "name");
+
+    if (fieldNorm === normalizeKey(idField)) {
+        return getRecordValue(activeUserCtx.activeUser, idField);
+    }
+    if (fieldNorm === "employeename" || fieldNorm === "requester" || fieldNorm === normalizeKey(nameField)) {
+        return getRecordValue(activeUserCtx.activeUser, nameField);
+    }
+    return undefined;
+}
+
+/**
+ * Evaluates declarative form calculations (such as dateDiffDays or multiply).
+ */
+function applyFormCalculations(formEl, calculations) {
+    if (!Array.isArray(calculations) || calculations.length === 0) {
+        return null;
+    }
+
+    for (const calc of calculations) {
+        if (!calc || typeof calc !== "object") {
+            continue;
+        }
+        const op = getSafeText(calc.operation, "").toLowerCase();
+        const targetInput = findFormInputByName(formEl, calc.targetField);
+
+        if (op === "datediffdays") {
+            const startInput = findFormInputByName(formEl, calc.startField);
+            const endInput = findFormInputByName(formEl, calc.endField);
+            if (!startInput || !endInput || !targetInput) {
+                continue;
+            }
+
+            if (!startInput.value || !endInput.value) {
+                targetInput.value = "";
+                continue;
+            }
+
+            const startUtc = parseUtcDate(startInput.value);
+            const endUtc = parseUtcDate(endInput.value);
+            if (startUtc === null || endUtc === null) {
+                targetInput.value = "";
+                continue;
+            }
+
+            if (endUtc < startUtc) {
+                targetInput.value = "";
+                markFieldInvalid(endInput, "End date cannot be earlier than start date.");
+                return "End date cannot be earlier than start date.";
+            }
+
+            const diffDays = Math.round((endUtc - startUtc) / 86400000) + (calc.inclusive === false ? 0 : 1);
+            targetInput.value = String(diffDays);
+        } else if (op === "multiply") {
+            const leftInput = findFormInputByName(formEl, calc.leftField);
+            const rightInput = findFormInputByName(formEl, calc.rightField);
+            if (!leftInput || !rightInput || !targetInput) {
+                continue;
+            }
+            const a = Number(leftInput.value || 0);
+            const b = Number(rightInput.value || 0);
+            targetInput.value = !Number.isNaN(a) && !Number.isNaN(b) ? String(a * b) : "";
+        }
+    }
+
+    return null;
+}
+
+function parseUtcDate(dateStr) {
+    const parts = String(dateStr).split("-");
+    if (parts.length !== 3) {
+        return null;
+    }
+    const year = Number(parts[0]);
+    const month = Number(parts[1]);
+    const day = Number(parts[2]);
+    if (Number.isNaN(year) || Number.isNaN(month) || Number.isNaN(day)) {
+        return null;
+    }
+    return Date.UTC(year, month - 1, day);
+}
+
+/**
+ * Checks available balance for the selected category and updates the live hint box.
+ * Returns an error string if the requested amount exceeds the remaining balance.
+ */
+function evaluateQuotaHint(formEl, quotaCheck, blueprint, appKey, activeUserCtx, hintBox) {
+    const qt = blueprint.quotaTracking;
+    if (!qt || !quotaCheck) {
+        return null;
+    }
+
+    const ownerInput = findFormInputByName(formEl, quotaCheck.ownerField);
+    const categoryInput = findFormInputByName(formEl, quotaCheck.categoryField);
+    const amountInput = findFormInputByName(formEl, quotaCheck.amountField);
+
+    const ownerIdentifier = ownerInput ? ownerInput.value : null;
+    const owner = findQuotaOwnerRecord(blueprint, appKey, ownerIdentifier, activeUserCtx);
+    const categoryValue = categoryInput ? categoryInput.value : "";
+    const category = findQuotaCategory(qt, categoryValue);
+
+    if (!owner || !category) {
+        if (hintBox) {
+            hintBox.classList.remove("insufficient");
+            hintBox.textContent = "Select a leave type and dates to see your available balance.";
+        }
+        return null;
+    }
+
+    const remaining = Number(getRecordValue(owner, category.remainingField) ?? 0);
+    const ownerName = getRecordValue(owner, getSafeText(qt.ownerNameField, "name")) || "Employee";
+    const requested = amountInput && amountInput.value !== "" ? Number(amountInput.value) : 0;
+
+    if (requested > remaining) {
+        const msg = "Insufficient " + category.label + " balance for " + ownerName
+            + ": requested " + requested + " days, but only " + remaining + " days available.";
+        if (hintBox) {
+            hintBox.classList.add("insufficient");
+            hintBox.textContent = msg;
+        }
+        if (amountInput) {
+            markFieldInvalid(amountInput, msg);
+        }
+        return msg;
+    }
+
+    if (hintBox) {
+        hintBox.classList.remove("insufficient");
+        hintBox.textContent = "Available " + category.label + " balance for " + ownerName + ": "
+            + remaining + " days" + (requested > 0 ? " (Requesting: " + requested + " days)" : "");
+    }
+    return null;
+}
+
+function findFormInputByName(formEl, fieldName) {
+    if (!fieldName) {
+        return null;
+    }
+    const targetNorm = normalizeKey(fieldName);
+    const inputs = formEl.querySelectorAll("input, select, textarea");
+    for (const input of inputs) {
+        if (normalizeKey(input.name) === targetNorm) {
+            return input;
+        }
+    }
+    return null;
+}
+
+function markFieldInvalid(inputEl, message) {
+    const wrapper = inputEl.closest(".dynamic-field");
+    if (!wrapper) {
+        return;
+    }
+    wrapper.classList.add("invalid");
+    const errSpan = wrapper.querySelector(".field-error-text");
+    if (errSpan) {
+        errSpan.textContent = message;
+    }
 }
 
 /**
@@ -1082,6 +1651,9 @@ function createFormField(fieldDef, initialValue) {
         inputEl.dataset.required = "true";
         inputEl.required = true;
     }
+    if (fieldDef.readonly === true) {
+        inputEl.readOnly = true;
+    }
     if (typeof fieldDef.placeholder === "string" && fieldType !== "select" && fieldType !== "checkbox") {
         inputEl.placeholder = fieldDef.placeholder;
     }
@@ -1089,7 +1661,6 @@ function createFormField(fieldDef, initialValue) {
         inputEl.dataset.minLength = String(rules.minLength);
     }
 
-    // Pre-fill value when editing an existing record
     if (initialValue !== undefined && initialValue !== null) {
         if (fieldType === "checkbox") {
             inputEl.checked = initialValue === true || initialValue === "Yes" || initialValue === "true";
@@ -1122,9 +1693,6 @@ function createFormField(fieldDef, initialValue) {
     return wrapper;
 }
 
-/**
- * Collects all field values from a dynamic form into a plain object.
- */
 function collectFormValues(formEl) {
     const values = {};
     const inputs = formEl.querySelectorAll("input, select, textarea");
@@ -1143,11 +1711,7 @@ function collectFormValues(formEl) {
     return values;
 }
 
-/**
- * Validates required fields, minLength, and basic email format.
- */
 function validateDynamicForm(formEl) {
-    clearFormErrors(formEl);
     let isFormValid = true;
 
     const fieldWrappers = formEl.querySelectorAll(".dynamic-field");
@@ -1191,9 +1755,6 @@ function validateDynamicForm(formEl) {
     return isFormValid;
 }
 
-/**
- * Clears previous validation highlights and messages on a form.
- */
 function clearFormErrors(formEl) {
     const wrappers = formEl.querySelectorAll(".dynamic-field");
     for (const wrapper of wrappers) {
@@ -1207,9 +1768,9 @@ function clearFormErrors(formEl) {
 
 /**
  * Creates an interactive table section backed by localStorage records,
- * supporting Add, Edit, Delete, View, Approve, Reject, and custom actions.
+ * supporting filtering, CRUD, and guarded approval/rejection actions.
  */
-function createTableSection(tableDef, tableIndex, currentScreen, blueprint, appKey, onNavigate, bannerArea) {
+function createTableSection(tableDef, tableIndex, currentScreen, blueprint, appKey, activeUserCtx, onNavigate, bannerArea) {
     const card = document.createElement("div");
     card.className = "dynamic-section-card";
 
@@ -1232,9 +1793,9 @@ function createTableSection(tableDef, tableIndex, currentScreen, blueprint, appK
     }
 
     const bucketKey = getTableBucketKey(currentScreen, tableDef, tableIndex);
-    const records = getBucketRecords(appKey, bucketKey);
+    const allRecords = getBucketRecords(appKey, bucketKey);
+    const records = filterTableRecords(allRecords, tableDef.filter, activeUserCtx);
 
-    // Show selected record details when "View" was clicked for this table
     if (activeViewedRecord && activeViewedRecord.bucketKey === bucketKey) {
         card.appendChild(createRecordDetailsBox(activeViewedRecord.record, columns, () => {
             activeViewedRecord = null;
@@ -1242,7 +1803,6 @@ function createTableSection(tableDef, tableIndex, currentScreen, blueprint, appK
         }));
     }
 
-    // Show inline fallback editor if editing a record belonging to a table without a blueprint form
     if (activeEditState
             && activeEditState.appKey === appKey
             && activeEditState.bucketKey === bucketKey
@@ -1253,12 +1813,14 @@ function createTableSection(tableDef, tableIndex, currentScreen, blueprint, appK
     if (records.length === 0) {
         const emptyState = document.createElement("div");
         emptyState.className = "table-empty-state";
-        emptyState.textContent = "No records saved yet. Submit the form to add your first record.";
+        const hasFilter = tableDef.filter && Object.keys(tableDef.filter).length > 0;
+        emptyState.textContent = hasFilter
+            ? "No matching records right now."
+            : "No records saved yet. Submit the form to add your first record.";
         card.appendChild(emptyState);
         return card;
     }
 
-    // Ensure Edit and Delete are always available alongside any blueprint-configured actions
     const rowActions = buildTableRowActions(tableDef.actions);
 
     const wrapper = document.createElement("div");
@@ -1325,6 +1887,7 @@ function createTableSection(tableDef, tableIndex, currentScreen, blueprint, appK
                     currentScreen,
                     blueprint,
                     appKey,
+                    activeUserCtx,
                     onNavigate,
                     bannerArea
                 );
@@ -1345,9 +1908,27 @@ function createTableSection(tableDef, tableIndex, currentScreen, blueprint, appK
     return card;
 }
 
-/**
- * Combines configured table actions with guaranteed Edit and Delete operations.
- */
+function filterTableRecords(records, filter, activeUserCtx) {
+    if (!filter || typeof filter !== "object" || Object.keys(filter).length === 0) {
+        return records;
+    }
+
+    return records.filter((record) => {
+        for (const key of Object.keys(filter)) {
+            let expected = filter[key];
+            if (expected === "$activeUser" && activeUserCtx && activeUserCtx.activeUser) {
+                const idField = getSafeText(activeUserCtx.config.idField, "id");
+                expected = getRecordValue(activeUserCtx.activeUser, idField);
+            }
+            const actual = getRecordValue(record, key);
+            if (normalizeKey(actual) !== normalizeKey(expected)) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
 function buildTableRowActions(configuredActions) {
     const actions = Array.isArray(configuredActions)
         ? configuredActions.filter((a) => a && typeof a === "object")
@@ -1367,9 +1948,6 @@ function buildTableRowActions(configuredActions) {
     return result;
 }
 
-/**
- * Maps a configured action's type or label to a standard interactive behavior.
- */
 function classifyAction(action) {
     const type = getSafeText(action && action.type, "").toLowerCase();
     const label = getSafeText(action && action.label, "").toLowerCase();
@@ -1396,7 +1974,8 @@ function classifyAction(action) {
 }
 
 /**
- * Executes a table row action (Edit, Delete, Approve, Reject, View, Navigate, or custom).
+ * Executes a table row action with declarative guards (requireStatus, preventSelfAction)
+ * and quota deduction effects on approval.
  */
 function handleTableRowAction(
         action,
@@ -1407,6 +1986,7 @@ function handleTableRowAction(
         currentScreen,
         blueprint,
         appKey,
+        activeUserCtx,
         onNavigate,
         bannerArea) {
     if (actionKind === "delete") {
@@ -1441,15 +2021,58 @@ function handleTableRowAction(
     }
 
     if (actionKind === "approve" || actionKind === "reject") {
+        const rules = action && action.rules && typeof action.rules === "object" ? action.rules : {};
+        const currentStatus = findStatusValue(record) || "Pending";
+        const requiredStatus = getSafeText(rules.requireStatus, "Pending");
+
+        // Guard 1: Prevent duplicate approval or rejection
+        if (normalizeKey(currentStatus) !== normalizeKey(requiredStatus)) {
+            showScreenBanner(
+                bannerArea,
+                "Action blocked: request is already " + currentStatus + " and cannot be modified again.",
+                "error"
+            );
+            return;
+        }
+
+        // Guard 2: Prevent managers from approving or rejecting their own requests
+        const shouldBlockSelf = rules.preventSelfAction === true
+            || (blueprint.userContext && blueprint.userContext.enabled);
+        if (shouldBlockSelf && activeUserCtx && activeUserCtx.activeUser) {
+            const ownerField = getSafeText(rules.ownerField, getSafeText(activeUserCtx.config.idField, "employeeId"));
+            const recordOwnerId = getRecordValue(record, ownerField);
+            const recordOwnerName = getRecordValue(record, "employeeName") || getRecordValue(record, "name");
+            const activeId = getRecordValue(activeUserCtx.activeUser, getSafeText(activeUserCtx.config.idField, "employeeId"));
+            const activeName = getRecordValue(activeUserCtx.activeUser, getSafeText(activeUserCtx.config.nameField, "name"));
+
+            const matchesById = recordOwnerId && activeId && normalizeKey(recordOwnerId) === normalizeKey(activeId);
+            const matchesByName = recordOwnerName && activeName && normalizeKey(recordOwnerName) === normalizeKey(activeName);
+
+            if (matchesById || matchesByName) {
+                showScreenBanner(
+                    bannerArea,
+                    "Action blocked: managers cannot approve or reject their own requests.",
+                    "error"
+                );
+                return;
+            }
+        }
+
+        // Effect on Approve: Deduct requested quota/days from the employee's balance
+        let deductionMessage = "";
+        if (actionKind === "approve" && (rules.deductQuota || blueprint.quotaTracking)) {
+            const deductResult = applyQuotaDeduction(blueprint, appKey, record, rules.deductQuota, activeUserCtx);
+            if (deductResult.error) {
+                showScreenBanner(bannerArea, deductResult.error, "error");
+                return;
+            }
+            deductionMessage = deductResult.message || "";
+        }
+
         const newStatus = actionKind === "approve" ? "Approved" : "Rejected";
         const statusKey = getStatusFieldKey(record, tableDef);
         const records = getBucketRecords(appKey, bucketKey);
-        const updated = records.map((r) => {
-            if (r._id === record._id) {
-                return { ...r, [statusKey]: newStatus };
-            }
-            return r;
-        });
+        const updated = records.map((r) => (r._id === record._id ? { ...r, [statusKey]: newStatus } : r));
         saveBucketRecords(appKey, bucketKey, updated);
 
         if (activeViewedRecord && activeViewedRecord.record._id === record._id) {
@@ -1459,7 +2082,11 @@ function handleTableRowAction(
             };
         }
 
-        onNavigate(currentScreen.id, "Record marked as " + newStatus + ".", "success");
+        const successMsg = actionKind === "approve"
+            ? ("Request approved." + (deductionMessage ? " " + deductionMessage : ""))
+            : "Request rejected. Leave balance remains unchanged.";
+
+        onNavigate(currentScreen.id, successMsg, "success");
         return;
     }
 
@@ -1474,7 +2101,6 @@ function handleTableRowAction(
         return;
     }
 
-    // Generic custom configured action: update status column if present, or report action
     const label = getSafeText(action.label, "Completed");
     if (tableHasStatusColumn(tableDef)) {
         const statusKey = getStatusFieldKey(record, tableDef);
@@ -1488,8 +2114,65 @@ function handleTableRowAction(
 }
 
 /**
- * Finds which screen in the blueprint contains the form targeting a given table bucket.
+ * Deducts the requested amount from the matching owner's quota balance in localStorage.
  */
+function applyQuotaDeduction(blueprint, appKey, record, deductCfg, activeUserCtx) {
+    const qt = blueprint.quotaTracking;
+    if (!qt || !qt.ownerEntity) {
+        return { message: "" };
+    }
+
+    const cfg = deductCfg && typeof deductCfg === "object" ? deductCfg : {};
+    const ownerField = getSafeText(cfg.ownerField, getSafeText(qt.ownerKeyField, "employeeId"));
+    const categoryField = getSafeText(cfg.categoryField, "leaveType");
+    const amountField = getSafeText(cfg.amountField, "days");
+
+    const ownerIdentifier = getRecordValue(record, ownerField)
+        || getRecordValue(record, "employeeName")
+        || getRecordValue(record, "name");
+    const owner = findQuotaOwnerRecord(blueprint, appKey, ownerIdentifier, activeUserCtx);
+
+    const categoryVal = getRecordValue(record, categoryField);
+    const category = findQuotaCategory(qt, categoryVal);
+    const requestedAmount = Number(getRecordValue(record, amountField) || 0);
+
+    if (!owner || !category || Number.isNaN(requestedAmount) || requestedAmount <= 0) {
+        return { message: "" };
+    }
+
+    const allocated = Number(getRecordValue(owner, category.allocatedField) ?? category.defaultAllocated ?? 0);
+    const currentUsed = Number(getRecordValue(owner, category.usedField) ?? 0);
+    const currentRemaining = Number(getRecordValue(owner, category.remainingField) ?? Math.max(0, allocated - currentUsed));
+
+    if (requestedAmount > currentRemaining) {
+        return {
+            error: "Cannot approve: insufficient " + category.label + " balance (" + currentRemaining + " days remaining)."
+        };
+    }
+
+    const newUsed = currentUsed + requestedAmount;
+    const newRemaining = Math.max(0, allocated - newUsed);
+
+    const ownerBucket = "entity:" + qt.ownerEntity;
+    const owners = getBucketRecords(appKey, ownerBucket);
+    const updatedOwners = owners.map((o) => {
+        if (o._id === owner._id) {
+            return {
+                ...o,
+                [category.usedField]: newUsed,
+                [category.remainingField]: newRemaining
+            };
+        }
+        return o;
+    });
+
+    saveBucketRecords(appKey, ownerBucket, updatedOwners);
+
+    return {
+        message: "Deducted " + requestedAmount + " days from " + category.label + " (" + newRemaining + " days remaining)."
+    };
+}
+
 function findScreenWithMatchingForm(blueprint, currentScreen, bucketKey) {
     const screens = Array.isArray(blueprint.screens) ? blueprint.screens : [];
 
@@ -1510,9 +2193,6 @@ function findScreenWithMatchingForm(blueprint, currentScreen, bucketKey) {
     return null;
 }
 
-/**
- * Fallback editor rendered inside the table card only when no form exists in the blueprint.
- */
 function createInlineFallbackEditForm(tableDef, bucketKey, currentScreen, appKey, onNavigate, bannerArea) {
     const cols = Array.isArray(tableDef.columns) ? tableDef.columns : [];
     const fallbackFormDef = {
@@ -1562,6 +2242,7 @@ function createInlineFallbackEditForm(tableDef, bucketKey, currentScreen, appKey
 
     formEl.addEventListener("submit", (event) => {
         event.preventDefault();
+        clearFormErrors(formEl);
         if (!validateDynamicForm(formEl)) {
             showScreenBanner(bannerArea, "Please fix the required fields highlighted below.", "error");
             return;
@@ -1578,9 +2259,6 @@ function createInlineFallbackEditForm(tableDef, bucketKey, currentScreen, appKey
     return card;
 }
 
-/**
- * Displays a read-only detail box when a user clicks View on a table row.
- */
 function createRecordDetailsBox(record, columns, onClose) {
     const box = document.createElement("div");
     box.className = "record-details-box";
@@ -1612,9 +2290,6 @@ function createRecordDetailsBox(record, columns, onClose) {
     return box;
 }
 
-/**
- * Renders screen-level action buttons.
- */
 function createActionButtons(actions, onNavigate, onFeedback) {
     const bar = document.createElement("div");
     bar.className = "app-action-bar";
@@ -1644,9 +2319,6 @@ function createActionButtons(actions, onNavigate, onFeedback) {
     return bar;
 }
 
-/**
- * Displays a status banner inside the currently active generated screen.
- */
 function showScreenBanner(bannerContainer, message, type) {
     bannerContainer.replaceChildren();
     const banner = document.createElement("div");
@@ -1660,9 +2332,6 @@ function showScreenBanner(bannerContainer, message, type) {
     bannerContainer.appendChild(banner);
 }
 
-/**
- * Finds the matching cell value on a record for a given column definition.
- */
 function getCellValueForColumn(record, col) {
     if (!record || !col) {
         return "—";
@@ -1672,9 +2341,6 @@ function getCellValueForColumn(record, col) {
     return val !== undefined && val !== null && String(val).trim() !== "" ? String(val) : "—";
 }
 
-/**
- * Looks up a field value on a record by exact or normalized key name.
- */
 function getRecordValue(record, key) {
     if (!record || typeof record !== "object" || !key) {
         return undefined;
@@ -1739,9 +2405,6 @@ function findStatusValue(record) {
     return "";
 }
 
-/**
- * Returns a trimmed non-empty string or a safe fallback value.
- */
 function getSafeText(value, fallback) {
     if (typeof value === "string" && value.trim().length > 0) {
         return value.trim();
@@ -1749,9 +2412,6 @@ function getSafeText(value, fallback) {
     return fallback;
 }
 
-/**
- * Clears the generated application display area and removes the last active blueprint reference.
- */
 function clearOutputArea() {
     latestGeneratedBlueprint = null;
     activeEditState = null;
@@ -1764,9 +2424,6 @@ function clearOutputArea() {
     formMessage.textContent = "";
 }
 
-/**
- * Displays a status or validation message below the form.
- */
 function showMessage(message, isSuccess) {
     formMessage.textContent = message;
     formMessage.classList.toggle("success", isSuccess);

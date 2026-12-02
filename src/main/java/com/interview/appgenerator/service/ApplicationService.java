@@ -3,6 +3,8 @@ package com.interview.appgenerator.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.stereotype.Service;
 
 /**
@@ -27,6 +29,41 @@ public class ApplicationService {
             "backgroundColor": "#f8fafc",
             "layout": "sidebar"
           },
+          "userContext": {
+            "enabled": true,
+            "userEntity": "employees",
+            "idField": "employeeId",
+            "nameField": "name",
+            "roleField": "role",
+            "defaultUserId": "EMP001"
+          },
+          "quotaTracking": {
+            "ownerEntity": "employees",
+            "ownerKeyField": "employeeId",
+            "ownerNameField": "name",
+            "categories": [
+              {
+                "key": "Casual Leave",
+                "label": "Casual Leave",
+                "allocatedField": "casualAllocated",
+                "usedField": "casualUsed",
+                "remainingField": "casualRemaining",
+                "defaultAllocated": 12
+              }
+            ]
+          },
+          "seedData": {
+            "employees": [
+              {
+                "employeeId": "EMP001",
+                "name": "Alice Johnson",
+                "role": "Employee",
+                "casualAllocated": 12,
+                "casualUsed": 0,
+                "casualRemaining": 12
+              }
+            ]
+          },
           "navigation": [
             { "label": "Menu Label", "screenId": "screen_id" }
           ],
@@ -35,16 +72,36 @@ public class ApplicationService {
               "id": "screen_id",
               "title": "Screen Title",
               "type": "dashboard | form | list",
+              "quotaDisplay": {
+                "showForActiveUser": true
+              },
               "forms": [
                 {
                   "id": "form_id",
                   "title": "Form Title",
+                  "entity": "entity_name",
+                  "calculations": [
+                    {
+                      "targetField": "days",
+                      "operation": "dateDiffDays",
+                      "startField": "startDate",
+                      "endField": "endDate",
+                      "inclusive": true
+                    }
+                  ],
+                  "quotaCheck": {
+                    "ownerField": "employeeId",
+                    "categoryField": "leaveType",
+                    "amountField": "days",
+                    "showAvailableHint": true
+                  },
                   "fields": [
                     {
                       "name": "fieldName",
                       "label": "Field Label",
                       "type": "text | number | date | email | select | textarea | checkbox",
                       "placeholder": "Helpful placeholder",
+                      "readonly": false,
                       "options": [],
                       "validationRules": {
                         "required": true,
@@ -62,11 +119,17 @@ public class ApplicationService {
                 {
                   "id": "table_id",
                   "title": "Table Title",
+                  "entity": "entity_name",
+                  "filter": {},
                   "columns": [
                     { "key": "fieldName", "label": "Column Label", "type": "text" }
                   ],
                   "actions": [
-                    { "label": "View", "type": "view" }
+                    {
+                      "label": "View",
+                      "type": "view",
+                      "rules": {}
+                    }
                   ]
                 }
               ],
@@ -81,6 +144,15 @@ public class ApplicationService {
         - Every screen must include "id", "title", "forms" (array), "tables" (array), and "actions" (array).
         - Across the screens, include at least one form with fields (each field having "validationRules") and at least one table with columns.
         - Every navigation "screenId" must match a screen "id".
+        - Only include "userContext", "quotaTracking", "seedData", "quotaDisplay", "calculations", "quotaCheck", "filter", and "rules" when the requirements need user roles, quotas/balances, date/number calculations, or approval workflows.
+        - When multiple screens view or update the same data (e.g. a dashboard queue, history table, and submission form), give them the same "entity" name and use "filter" (such as {"status": "Pending"}) on queue tables.
+        - Every "targetField" referenced in "calculations" MUST also be included inside that form's "fields" array with "readonly": true.
+        - Whenever a requirement mentions both Employee Dashboard and Manager Dashboard, create separate screens for them (Employee Dashboard with "quotaDisplay": {"showForActiveUser": true}, and Manager Dashboard with the pending approval table).
+        - On the general requests/history table (unfiltered) as well as the Manager Dashboard queue, include "Approve" and "Reject" actions with their "rules" so status guards prevent duplicate approval/rejection.
+        - When approval actions must prevent self-approval, prevent duplicate decisions, or deduct a quota/balance on approval, attach "rules" on the Approve/Reject action:
+          - Approve: {"requireStatus": "Pending", "preventSelfAction": true, "ownerField": "employeeId", "deductQuota": {"ownerField": "employeeId", "categoryField": "leaveType", "amountField": "days"}}
+          - Reject: {"requireStatus": "Pending", "preventSelfAction": true, "ownerField": "employeeId"}
+        - When seedData defines users/employees with roles (e.g. Employee and Manager), include at least one Employee and one Manager with non-zero initial allocated/remaining balances matching all quotaTracking categories.
         """;
 
     private final GroqService groqService;
@@ -186,9 +258,9 @@ public class ApplicationService {
             requireNonEmptyText(screen, "id", prefix + ".id");
             requireNonEmptyText(screen, "title", prefix + ".title");
 
-            JsonNode forms = requireArray(screen, "forms", prefix + ".forms");
-            JsonNode tables = requireArray(screen, "tables", prefix + ".tables");
-            requireArray(screen, "actions", prefix + ".actions");
+            JsonNode forms = getOrInitArray(screen, "forms", prefix + ".forms");
+            JsonNode tables = getOrInitArray(screen, "tables", prefix + ".tables");
+            getOrInitArray(screen, "actions", prefix + ".actions");
 
             totalForms += forms.size();
             totalTables += tables.size();
@@ -210,7 +282,7 @@ public class ApplicationService {
             JsonNode form = forms.get(j);
             String formPath = screenPrefix + ".forms[" + j + "]";
             JsonNode fields = requireNonEmptyArray(form, "fields", formPath + ".fields");
-            requireArray(form, "actions", formPath + ".actions");
+            getOrInitArray(form, "actions", formPath + ".actions");
 
             for (int k = 0; k < fields.size(); k++) {
                 JsonNode field = fields.get(k);
@@ -220,7 +292,9 @@ public class ApplicationService {
                 requireNonEmptyText(field, "type", fieldPath + ".type");
 
                 JsonNode rules = field.get("validationRules");
-                if (rules == null || !rules.isObject()) {
+                if (rules == null && field instanceof ObjectNode objNode) {
+                    objNode.set("validationRules", objectMapper.createObjectNode());
+                } else if (rules != null && !rules.isObject()) {
                     throw new IllegalStateException(
                         "Generated blueprint is missing object '" + fieldPath + ".validationRules'."
                     );
@@ -234,7 +308,7 @@ public class ApplicationService {
             JsonNode table = tables.get(j);
             String tablePath = screenPrefix + ".tables[" + j + "]";
             JsonNode columns = requireNonEmptyArray(table, "columns", tablePath + ".columns");
-            requireArray(table, "actions", tablePath + ".actions");
+            getOrInitArray(table, "actions", tablePath + ".actions");
 
             for (int k = 0; k < columns.size(); k++) {
                 JsonNode column = columns.get(k);
@@ -243,6 +317,16 @@ public class ApplicationService {
                 requireNonEmptyText(column, "label", colPath + ".label");
             }
         }
+    }
+
+    private JsonNode getOrInitArray(JsonNode parent, String fieldName, String pathLabel) {
+        JsonNode node = parent != null ? parent.get(fieldName) : null;
+        if (node == null && parent instanceof ObjectNode objNode) {
+            ArrayNode empty = objectMapper.createArrayNode();
+            objNode.set(fieldName, empty);
+            return empty;
+        }
+        return requireArray(parent, fieldName, pathLabel);
     }
 
     private void requireNonEmptyText(JsonNode parent, String fieldName, String pathLabel) {
